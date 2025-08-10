@@ -1,4 +1,3 @@
-# trade_state_manager.py - Single File Version
 import json
 import os
 from pathlib import Path
@@ -49,6 +48,14 @@ class TradeStateManager:
         
     def get_state(self, pair: str) -> TradeState:
         """Get current state for a pair"""
+        # Auto-cleanup check every 100 calls
+        if not hasattr(self, '_get_state_calls'):
+            self._get_state_calls = 0
+        
+        self._get_state_calls += 1
+        if self._get_state_calls % 100 == 0:
+            self.cleanup_stale_states()
+        
         return self.states.get(pair, TradeState.IDLE)
     
     def _serialize_state_data(self) -> dict:
@@ -158,27 +165,26 @@ class TradeStateManager:
         """Save single state (triggers full save with auto-save logic)"""
         self.save_all_states(force=False)
     
-    def transition(self, pair: str, new_state: TradeState, metadata: dict[str, Any] = None):
-        """Transition with auto-save"""
+    def transition(self, pair, new_state: TradeState, metadata: dict[str, Any] = None):
         old_state = self.get_state(pair)
-        
         if not self._is_valid_transition(old_state, new_state):
-            logger.warning(f"{pair}: Invalid transition from {old_state} to {new_state}")
+            logger.warning(f"{pair}: Invalid transition {old_state} -> {new_state}")
             return False
-        
+
         self.states[pair] = new_state
-        
+        if pair not in self.trade_metadata:
+            self.trade_metadata[pair] = {}
+
         if metadata:
-            if pair not in self.trade_metadata:
-                self.trade_metadata[pair] = {}
             self.trade_metadata[pair].update(metadata)
-            self.trade_metadata[pair]['last_transition'] = datetime.now()
-        
+
+        now = datetime.now()
+        self.trade_metadata[pair]['last_transition'] = now
+        if new_state == TradeState.ENTERING and 'entry_time' not in self.trade_metadata[pair]:
+            self.trade_metadata[pair]['entry_time'] = now
+
         logger.info(f"{pair}: State transition {old_state} -> {new_state}")
-        
-        # Auto-save on state changes
         self.save_all_states(force=False)
-        
         return True
     
     def _is_valid_transition(self, from_state: TradeState, to_state: TradeState) -> bool:
@@ -232,20 +238,14 @@ class TradeStateManager:
         return self.get_state(pair) in [TradeState.MANAGING, TradeState.SCALING_IN]
 
     def should_force_exit(self, pair: str) -> bool:
-        """Check if exit should be forced"""
         state = self.get_state(pair)
-        
-        # Check for emergency conditions
         if state == TradeState.EMERGENCY_EXIT:
             return True
-        
-        # Check for timeout
         if pair in self.trade_metadata:
             last_transition = self.trade_metadata[pair].get('last_transition')
-            if last_transition and (datetime.now() - last_transition) > timedelta(hours=48):
+            if last_transition and (datetime.now() - last_transition) > timedelta(hours=MAX_TRADE_DURATION_HOURS):
                 logger.warning(f"{pair}: Trade timeout - forcing exit")
                 return True
-        
         return False
 
     def get_trade_quality(self, pair: str) -> str:

@@ -92,8 +92,8 @@ class AlexOpusV1(IStrategy):
     }
     
     # Add parameter to choose exit system
-    use_mml_exits = BooleanParameter(default=True, space="sell", optimize=False)
-    use_simple_exits = BooleanParameter(default=False, space="sell", optimize=False)
+    use_mml_exits = True
+    use_simple_exits = False
     use_emergency_exits = True
     
     # 🚨  REGIME CHANGE DETECTION PARAMETERS (NEU)
@@ -109,7 +109,6 @@ class AlexOpusV1(IStrategy):
     volume_spike_multiplier = DecimalParameter(2.0, 5.0, default=3.0, decimals=1, space="sell", optimize=False, load=True)
     
     # Emergency Exit Protection
-    emergency_exit_enabled = BooleanParameter(default=True, space="sell", optimize=False, load=True)
     emergency_exit_profit_threshold = DecimalParameter(0.005, 0.03, default=0.015, decimals=3, space="sell", optimize=False, load=True)
     
     # Market Sentiment Protection
@@ -246,14 +245,18 @@ class AlexOpusV1(IStrategy):
     require_momentum_confirmation = BooleanParameter(default=True, space="buy", optimize=False, load=True)
     require_structure_confirmation = BooleanParameter(default=True, space="buy", optimize=False, load=True)
     
+    def _ult_thr_norm(self) -> float:
+        # Convert param (0.5..3.0) to normalized score (0..1)
+        return float(self.ultimate_score_threshold.value) / 5.0
+    
     def populate_indicators(self, dataframe: pd.DataFrame, metadata: dict) -> pd.DataFrame:
         """Optimized indicator calculation"""
         
         # Check cache
-        cache_key = f"{metadata['pair']}_{len(dataframe)}"
+        cache_key = f"{metadata['pair']}_{len(dataframe)}_{dataframe.index[-1] if not dataframe.empty else '0'}"
         if cache_key in self._indicator_cache:
             cached_df = self._indicator_cache[cache_key]
-            if len(cached_df) == len(dataframe):
+            if not cached_df.empty and not dataframe.empty and (cached_df.index[-1] == dataframe.index[-1]):
                 return cached_df
         
         # === BATCH CALCULATE BASIC INDICATORS ===
@@ -266,6 +269,8 @@ class AlexOpusV1(IStrategy):
         dataframe['ema50'] = ta.EMA(dataframe['close'], timeperiod=50)
         dataframe['ema100'] = ta.EMA(dataframe['close'], timeperiod=100)
         dataframe['atr'] = ta.ATR(dataframe['high'], dataframe['low'], dataframe['close'])
+        
+        dataframe['volatility'] = (dataframe['atr'] / dataframe['close']).fillna(0.0)
         
         # === MARKET STRUCTURE ===
         support, resistance = self.market_analyzer.calculate_support_resistance(dataframe)
@@ -412,7 +417,7 @@ class AlexOpusV1(IStrategy):
         return dataframe
     
     def _calculate_rolling_extrema_vectorized(self, dataframe: pd.DataFrame) -> pd.DataFrame:
-        """Vectorized rolling extrema calculation (massive performance improvement)"""
+        """Optimized rolling extrema calculation"""
         
         # Pre-calculate all windows at once
         windows = {
@@ -422,16 +427,25 @@ class AlexOpusV1(IStrategy):
             'cp': self.cp.value
         }
         
+        # Pre-compute ha_close rolling windows once
+        ha_close = dataframe['ha_close']
+        
+        # Vectorized calculation for all windows
         for name, window in windows.items():
-            # Vectorized min/max detection
-            rolling_min = dataframe['ha_close'].rolling(window=window).min()
-            rolling_max = dataframe['ha_close'].rolling(window=window).max()
+            # Use numba or direct numpy for speed
+            rolling_min = ha_close.rolling(window=window, min_periods=1).min()
+            rolling_max = ha_close.rolling(window=window, min_periods=1).max()
             
-            is_min = (dataframe['ha_close'] == rolling_min) & (dataframe['ha_close'] != dataframe['ha_close'].shift(1))
-            is_max = (dataframe['ha_close'] == rolling_max) & (dataframe['ha_close'] != dataframe['ha_close'].shift(1))
+            # Vectorized comparison
+            is_min = (ha_close == rolling_min) & (ha_close != ha_close.shift(1))
+            is_max = (ha_close == rolling_max) & (ha_close != ha_close.shift(1))
             
-            dataframe[f'min{name}'] = np.where(is_min, -window, 0).astype(np.int16)
-            dataframe[f'max{name}'] = np.where(is_max, window, 0).astype(np.int16)
+            # Direct assignment (avoid np.where for speed)
+            dataframe[f'min{name}'] = 0
+            dataframe.loc[is_min, f'min{name}'] = -window
+            
+            dataframe[f'max{name}'] = 0
+            dataframe.loc[is_max, f'max{name}'] = window
         
         return dataframe
     
@@ -910,6 +924,13 @@ class AlexOpusV1(IStrategy):
     def _calculate_exit_signal_indicators(self, dataframe: pd.DataFrame) -> pd.DataFrame:
         """Calculate exit signal indicators (from your original code)"""
         
+        # Ensure these exist for exit logic (also computed later in _calculate_ultimate_score)
+        if 'consecutive_green' not in dataframe.columns or 'consecutive_red' not in dataframe.columns:
+            green_candle = (dataframe['close'] > dataframe['open']).astype(np.int8)
+            red_candle = (dataframe['close'] < dataframe['open']).astype(np.int8)
+            dataframe['consecutive_green'] = green_candle.rolling(3).sum()
+            dataframe['consecutive_red'] = red_candle.rolling(3).sum()
+        
         # Momentum deterioration
         dataframe['momentum_deteriorating'] = (
             (dataframe['momentum_quality'] < dataframe['momentum_quality'].shift(1)) &
@@ -998,7 +1019,7 @@ class AlexOpusV1(IStrategy):
         
         # High quality setup detection
         dataframe['high_quality_setup'] = (
-            (dataframe['ultimate_score'] > self.ultimate_score_threshold.value) &
+            (dataframe['ultimate_score'] > self._ult_thr_norm()) &
             (dataframe['signal_strength'] >= 5) &
             (dataframe['volume_strength'] > 1.1) &
             (dataframe['rsi'] > 30) & (dataframe['rsi'] < 70)
@@ -1054,57 +1075,54 @@ class AlexOpusV1(IStrategy):
         self._indicator_cache[key] = dataframe.copy()
 
     def _calculate_entry_zones(self, dataframe: pd.DataFrame) -> pd.DataFrame:
-        """Improved entry zone calculation with dynamic sizing"""
+        """Improved entry zone calculation with better logic"""
         
-        # Calculate zone sizes based on ATR
-        atr_pct = dataframe['atr'] / dataframe['close']
-        zone_size = 0.01 + (atr_pct * 0.5)  # Dynamic zone size
+        # Dynamic zone sizing based on volatility
+        atr_pct = (dataframe['atr'] / dataframe['close']).clip(upper=0.05)
+        base_zone = 0.005  # 0.5% base
+        zone_size = base_zone + (atr_pct * 0.3)  # Scale with volatility
         
-        # Calculate key levels
-        dataframe['zone_upper'] = dataframe['close'] * (1 + zone_size)
-        dataframe['zone_lower'] = dataframe['close'] * (1 - zone_size)
+        # Long zones - use proper pandas operations
+        near_support = (dataframe['close'] / dataframe['support'] - 1).abs() <= zone_size
+        near_mml_02 = (dataframe['close'] / dataframe['[2/8]P'] - 1).abs() <= zone_size * 0.8
+        near_mml_01 = (dataframe['close'] / dataframe['[1/8]P'] - 1).abs() <= zone_size * 0.5
+        near_mml_00 = (dataframe['close'] / dataframe['[0/8]P'] - 1).abs() <= zone_size
         
-        # Long zones with better logic
-        dataframe['long_zone_price'] = (
-            # Near support levels
-            (dataframe['close'] <= dataframe['support'] * (1 + zone_size)) |
-            # MML support zones (weighted by importance)
-            (dataframe['close'] <= dataframe['[0/8]P'] * 1.01) |  # Strong support
-            (dataframe['close'] <= dataframe['[2/8]P'] * (1 + zone_size * 0.8)) |  # Medium support
-            (dataframe['close'] <= dataframe['[1/8]P'] * 1.005)  # Extreme support
-        )
+        dataframe['long_zone_price'] = (near_support | near_mml_02 | near_mml_01 | near_mml_00)
         
-        # Quality factors for zones
+        # Quality scoring with weights
         dataframe['long_zone_quality'] = (
-            dataframe['long_zone_price'].astype(int) +
-            (dataframe['rsi'] < 35).astype(int) +
+            dataframe['long_zone_price'].astype(int) * 2 +  # Price location weight
+            (dataframe['rsi'] < 35).astype(int) * 1.5 +
             (dataframe['volume_pressure'] > 0).astype(int) +
             (dataframe['structure_score'] > -1).astype(int) +
-            (dataframe['momentum_acceleration'] >= 0).astype(int)
+            (dataframe['momentum_acceleration'] >= 0).astype(int) * 0.5 +
+            (dataframe['minima'] == 1).astype(int) * 2  # At actual bottom
         )
         
-        # Define zones by quality
-        dataframe['strong_long_zone'] = (dataframe['long_zone_quality'] >= 4).astype(int)
-        dataframe['long_zone'] = (dataframe['long_zone_quality'] >= 3).astype(int)
+        # Zone thresholds
+        dataframe['strong_long_zone'] = (dataframe['long_zone_quality'] >= 5).astype(int)
+        dataframe['long_zone'] = (dataframe['long_zone_quality'] >= 3.5).astype(int)
         
         # Short zones (mirror logic)
-        dataframe['short_zone_price'] = (
-            (dataframe['close'] >= dataframe['resistance'] * (1 - zone_size)) |
-            (dataframe['close'] >= dataframe['[8/8]P'] * 0.99) |
-            (dataframe['close'] >= dataframe['[6/8]P'] * (1 - zone_size * 0.8)) |
-            (dataframe['close'] >= dataframe['[7/8]P'] * 0.995)
-        )
+        near_resistance = (dataframe['close'] / dataframe['resistance'] - 1).abs() <= zone_size
+        near_mml_68 = (dataframe['close'] / dataframe['[6/8]P'] - 1).abs() <= zone_size * 0.8
+        near_mml_78 = (dataframe['close'] / dataframe['[7/8]P'] - 1).abs() <= zone_size * 0.5
+        near_mml_88 = (dataframe['close'] / dataframe['[8/8]P'] - 1).abs() <= zone_size
+        
+        dataframe['short_zone_price'] = (near_resistance | near_mml_68 | near_mml_78 | near_mml_88)
         
         dataframe['short_zone_quality'] = (
-            dataframe['short_zone_price'].astype(int) +
-            (dataframe['rsi'] > 65).astype(int) +
+            dataframe['short_zone_price'].astype(int) * 2 +
+            (dataframe['rsi'] > 65).astype(int) * 1.5 +
             (dataframe['volume_pressure'] < 0).astype(int) +
             (dataframe['structure_score'] < 1).astype(int) +
-            (dataframe['momentum_acceleration'] <= 0).astype(int)
+            (dataframe['momentum_acceleration'] <= 0).astype(int) * 0.5 +
+            (dataframe['maxima'] == 1).astype(int) * 2
         )
         
-        dataframe['strong_short_zone'] = (dataframe['short_zone_quality'] >= 4).astype(int)
-        dataframe['short_zone'] = (dataframe['short_zone_quality'] >= 3).astype(int)
+        dataframe['strong_short_zone'] = (dataframe['short_zone_quality'] >= 5).astype(int)
+        dataframe['short_zone'] = (dataframe['short_zone_quality'] >= 3.5).astype(int)
         
         return dataframe
     
@@ -1139,7 +1157,7 @@ class AlexOpusV1(IStrategy):
             # Must be in a zone
             (dataframe['strong_long_zone'] == 1) &  # Strong zone preferred
             # Core requirements
-            (dataframe['ultimate_score'] > self.ultimate_score_threshold.value) &
+            (dataframe['ultimate_score'] > self._ult_thr_norm()) &
             (dataframe['signal_strength'] >= 5) &
             (dataframe['confluence_score'] >= self.confluence_threshold.value) &
             # Volume and momentum
@@ -1173,7 +1191,7 @@ class AlexOpusV1(IStrategy):
             # Must be in a zone (regular zone ok)
             (dataframe['long_zone'] == 1) &
             # Relaxed core requirements
-            (dataframe['ultimate_score'] > self.ultimate_score_threshold.value * 0.7) &
+            (dataframe['ultimate_score'] > self._ult_thr_norm() * 0.7) &
             (dataframe['signal_strength'] >= 4) &
             (dataframe['confluence_score'] >= 2) &
             # Basic volume and momentum
@@ -1367,15 +1385,11 @@ class AlexOpusV1(IStrategy):
         return dataframe
     
     def populate_exit_trend(self, dataframe: pd.DataFrame, metadata: dict) -> pd.DataFrame:
-        """
-        Enhanced exit logic with multiple exit systems
-        Now properly uses your MML exits!
-        """
-        if (dataframe.iloc[-1]['enter_long'] == 1) or (dataframe.iloc[-1]['enter_short'] == 1):
-            logger.info(
-                f"Entry signal on current candle for {metadata['pair']}. "
-                "Skipping exit logic for this candle."
-            )
+        """Enhanced exit logic with multiple exit systems"""
+        
+        # Skip exit logic if entry on current candle
+        if (dataframe.iloc[-1]['enter_long'] == 1) or (dataframe.iloc[-1].get('enter_short', 0) == 1):
+            logger.info(f"Entry signal on current candle for {metadata['pair']}. Skipping exit logic.")
             return dataframe
         
         # Initialize exit columns
@@ -1386,51 +1400,57 @@ class AlexOpusV1(IStrategy):
         # Check for forced exits from state manager
         if self.state_manager.should_force_exit(metadata['pair']):
             dataframe.iloc[-1, dataframe.columns.get_loc('exit_long')] = 1
-            dataframe.iloc[-1, dataframe.columns.get_loc('exit_short')] = 1
+            if self.can_short:
+                dataframe.iloc[-1, dataframe.columns.get_loc('exit_short')] = 1
             dataframe.iloc[-1, dataframe.columns.get_loc('exit_tag')] = 'forced_timeout'
-            
-            self.state_manager.transition(metadata['pair'], TradeState.EMERGENCY_EXIT)
+            self.state_manager.transition(metadata['pair'], TradeState.EXITING)
             return dataframe
         
         # Choose exit system based on parameters
         if self.use_mml_exits.value:
-            # Use your sophisticated MML exit system
-            dataframe = self.mml_exit_system.calculate_exits(df=dataframe, can_short=self.can_short)
+            dataframe = self.mml_exit_system.calculate_exits_with_state(
+                dataframe, 
+                self.state_manager,
+                metadata['pair'],
+                can_short=self.can_short
+            )
             
-            # Log MML exit details for major pairs
-            if metadata['pair'] in DEBUG_PAIRS:
-                recent_exits = dataframe['exit_long'].tail(5).sum() + dataframe['exit_short'].tail(5).sum()
-                if recent_exits > 0:
-                    idx = dataframe[dataframe['exit_long'] == 1].index[-1] if any(dataframe['exit_long']) else -1
-                    if idx >= 0:
-                        reason = self.mml_exit_system.get_exit_reason(dataframe, idx, 'long')
-                        logger.info(f"{metadata['pair']} MML Exit: {reason}")
+            # Now log if exits were triggered
+            if dataframe['exit_long'].any():
+                idx = dataframe.index[dataframe['exit_long'] == 1][-1]
+                logger.info(f"{metadata['pair']} MML Exit (long): {self.mml_exit_system.get_exit_reason(dataframe, idx, 'long')}")
+            
+            if self.can_short and dataframe['exit_short'].any():
+                idx = dataframe.index[dataframe['exit_short'] == 1][-1]
+                logger.info(f"{metadata['pair']} MML Exit (short): {self.mml_exit_system.get_exit_reason(dataframe, idx, 'short')}")
         
         elif self.use_simple_exits.value:
-            # Use simple opposite signal exits
             dataframe = self._apply_simple_exits(dataframe)
         
         else:
-            # Use hybrid approach - combine both systems
-            mml_df = self.mml_exit_system.calculate_exits(dataframe.copy(), can_short=self.can_short)
+            # Hybrid approach
+            mml_df = self.mml_exit_system.calculate_exits_with_state(
+                dataframe.copy(), 
+                self.state_manager,
+                metadata['pair'],
+                can_short=self.can_short
+            )
             simple_df = self._apply_simple_exits(dataframe.copy())
             
-            # Combine signals (MML takes priority)
             dataframe['exit_long'] = (mml_df['exit_long'] | simple_df['exit_long']).astype(int)
-            dataframe['exit_short'] = (mml_df['exit_short'] | simple_df['exit_short']).astype(int)
+            if self.can_short:
+                dataframe['exit_short'] = (mml_df['exit_short'] | simple_df['exit_short']).astype(int)
             
-            # Use MML tags where available, otherwise simple tags
             dataframe['exit_tag'] = mml_df['exit_tag'].where(
                 mml_df['exit_tag'] != '', 
                 simple_df['exit_tag']
             )
         
         # Update state manager on exits
-        if any(dataframe['exit_long']) or any(dataframe['exit_short']):
-            # Determine the correct state transition based on exit tag
-            last_exit_idx = dataframe[(dataframe['exit_long'] == 1) | (dataframe['exit_short'] == 1)].index[-1]
+        if dataframe['exit_long'].any() or dataframe.get('exit_short', pd.Series()).any():
+            last_exit_idx = dataframe[(dataframe['exit_long'] == 1) | (dataframe.get('exit_short', 0) == 1)].index[-1]
             exit_tag = dataframe.loc[last_exit_idx, 'exit_tag']
-
+            
             if 'Emergency' in exit_tag:
                 self.state_manager.transition(metadata['pair'], TradeState.EMERGENCY_EXIT)
             else:
@@ -1466,14 +1486,14 @@ class AlexOpusV1(IStrategy):
         return prot
     
     def custom_stake_amount(self, pair: str, current_time: datetime, current_rate: float,
-                           proposed_stake: float, min_stake: Optional[float], max_stake: float,
-                           leverage: float, entry_tag: Optional[str], side: str, **kwargs) -> float:
+                        proposed_stake: float, min_stake: Optional[float], max_stake: float,
+                        leverage: float, entry_tag: Optional[str], side: str, **kwargs) -> float:
         """Improved stake calculation using risk manager"""
         
         try:
             portfolio_value = self.wallets.get_total_stake_amount()
         except:
-            portfolio_value = 1000.0  # Fallback
+            portfolio_value = 1000.0
         
         # Get dynamic stop loss
         dataframe, _ = self.dp.get_analyzed_dataframe(pair=pair, timeframe=self.timeframe)
@@ -1485,28 +1505,24 @@ class AlexOpusV1(IStrategy):
         else:
             stop_loss_pct = abs(self.stoploss)
         
-        # Calculate position size
         position_size = self.risk_manager.calculate_position_size(
             portfolio_value=portfolio_value,
             risk_per_trade=self.risk_per_trade.value,
             stop_loss_pct=stop_loss_pct,
+            current_price=current_rate,  # Added this!
             max_position_pct=0.1
         )
         
-        # Apply state-based adjustments
+        # Apply quality-based adjustments
         trade_quality = self.state_manager.get_trade_quality(pair)
-        if trade_quality == 'high':
-            position_size *= 1.2
-        elif trade_quality == 'medium':
-            position_size *= 1.0
-        else:
-            position_size *= 0.8
+        quality_multiplier = {'high': 1.2, 'medium': 1.0, 'backup': 0.8}.get(trade_quality, 0.8)
+        position_size *= quality_multiplier
         
         # Ensure within limits
         position_size = max(min_stake or 0, min(position_size, max_stake))
         
-        logger.info(f"{pair} Position size: {position_size:.2f} USDT "
-                   f"(Quality: {trade_quality}, Stop: {stop_loss_pct:.2%})")
+        logger.info(f"{pair} Position: {position_size:.2f} USDT @ {current_rate:.4f} "
+                f"(Quality: {trade_quality}, Stop: {stop_loss_pct:.2%})")
         
         return position_size
     
@@ -1597,46 +1613,72 @@ class AlexOpusV1(IStrategy):
         
         return should_dca_now, reason
 
-    # Use in adjust_trade_position:
     def adjust_trade_position(self, trade: Trade, current_time: datetime, 
                             current_rate: float, current_profit: float,
                             min_stake: Optional[float], max_stake: float,
                             current_entry_rate: float, current_exit_rate: float,
                             current_entry_profit: float, current_exit_profit: float,
                             **kwargs) -> Optional[float]:
+        """Optimized DCA with profit-taking"""
         
         dataframe, _ = self.dp.get_analyzed_dataframe(trade.pair, self.timeframe)
         if dataframe.empty:
             return None
         
-        if self.state_manager.get_state(trade.pair) == TradeState.ENTERING:
-            logger.info(f"{trade.pair}: Entry order filled. Transitioning to MANAGING state.")
-            self.state_manager.transition(trade.pair, TradeState.MANAGING)
-        
         last_candle = dataframe.iloc[-1]
         
-        # ... profit taking logic ...
+        # Update state on first fill
+        if self.state_manager.get_state(trade.pair) == TradeState.ENTERING:
+            self.state_manager.transition(trade.pair, TradeState.MANAGING)
         
-        # DCA logic with new implementation
+        # === PROFIT TAKING (New!) ===
+        if current_profit > 0.02:  # 2% profit
+            # Check for partial exit conditions
+            should_take_profit = False
+            profit_reason = ""
+            
+            # Multiple profit-taking triggers
+            if current_profit > 0.05 and last_candle.get('maxima', 0) == 1:
+                should_take_profit = True
+                profit_reason = "5%_at_peak"
+            elif current_profit > 0.08:
+                should_take_profit = True
+                profit_reason = "8%_target"
+            elif current_profit > 0.03 and last_candle.get('exit_pressure', 0) > 4:
+                should_take_profit = True
+                profit_reason = "3%_exit_pressure"
+            
+            if should_take_profit:
+                # Calculate amount to sell (25-50% of position)
+                sell_percentage = 0.33 if current_profit < 0.05 else 0.5
+                sell_amount = trade.amount * sell_percentage
+                
+                logger.info(f"{trade.pair} Profit taking: {profit_reason} | "
+                        f"Profit: {current_profit:.2%} | Selling: {sell_percentage:.0%}")
+                
+                self.state_manager.transition(trade.pair, TradeState.SCALING_OUT)
+                return -sell_amount  # Negative for selling
+        
+        # === DCA LOGIC ===
         should_dca_now, dca_reason = self.should_dca(trade, current_profit, last_candle)
         
         if should_dca_now:
             self.state_manager.transition(trade.pair, TradeState.SCALING_IN)
             
-            # Calculate DCA amount with dynamic scaling
             order_num = trade.nr_of_successful_entries
-            
-            # Base amount with scaling
             base_amount = min_stake or 10.0
+            
+            # Dynamic scaling based on conditions
             scale_factor = self.safety_order_volume_scale.value ** order_num
             
-            # Adjust scale based on loss depth
-            if current_profit < -0.10:  # Deep loss
-                scale_factor *= 1.5  # Larger DCA
+            # Adjust for market conditions
+            if last_candle.get('regime_alert', False):
+                scale_factor *= 0.5  # Reduce DCA in regime change
+            elif current_profit < -0.10:
+                scale_factor *= 1.5  # Increase DCA in deep loss
             
-            dca_amount = base_amount * scale_factor
+            dca_amount = min(base_amount * scale_factor, max_stake)
             
-            # Log detailed DCA info
             logger.info(f"{trade.pair} DCA #{order_num}: {dca_reason} | "
                     f"Loss: {current_profit:.2%} | Amount: {dca_amount:.2f}")
             
@@ -1673,12 +1715,24 @@ class AlexOpusV1(IStrategy):
                 logger.warning(f"{pair} Entry blocked - Poor market health: {market_conditions['market_health']}")
                 return False
         
+        # Map entry_tag to a normalized quality
+        tag = entry_tag or ''
+        if 'HQ' in tag:
+            quality = 'high'
+        elif 'MQ' in tag:
+            quality = 'medium'
+        elif 'backup' in tag:
+            quality = 'backup'
+        else:
+            quality = 'unknown'
+        
         # Update state to managing after successful entry
         entry_metadata = {
-            'quality': entry_tag,
+            'quality': quality,
             'entry_type': side,
             'entry_price': rate,
-            'entry_time': current_time
+            'entry_time': current_time,
+            'entry_tag': tag
         }
         self.state_manager.transition(pair, TradeState.ENTERING, entry_metadata)
         
@@ -1689,6 +1743,28 @@ class AlexOpusV1(IStrategy):
                           exit_reason: str, current_time: datetime, **kwargs) -> bool:
         """Enhanced exit confirmation with state management"""
         
+        dataframe, _ = self.dp.get_analyzed_dataframe(pair, self.timeframe)
+        
+        if dataframe is not None and not dataframe.empty:
+            last_idx = dataframe.index[-1]
+            
+            # Calculate exit quality
+            exit_quality = self.mml_exit_system.calculate_exit_quality(
+                df=dataframe,
+                exit_row_idx=last_idx,
+                entry_price=trade.open_rate,
+                exit_type='long' if trade.is_long else 'short'
+            )
+            
+            # Log the quality metrics
+            logger.info(f"{pair} Exit Quality Score: {exit_quality['score']:.1f}/10 | "
+                       f"PnL: {exit_quality['pnl_pct']:.2f}% | "
+                       f"Reasons: {exit_quality['reasons']}")
+            
+            # You could also store this in trade metadata for analysis
+            if hasattr(trade, 'custom_exit_quality'):
+                trade.custom_exit_quality = exit_quality['score']
+                
         # Always allow emergency exits
         if self.state_manager.get_state(pair) == TradeState.EMERGENCY_EXIT:
             self.state_manager.reset_state(pair)
